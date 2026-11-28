@@ -1,143 +1,164 @@
-import os
-import hmac
+from __future__ import annotations
+
 import hashlib
+import hmac
+import json
 import logging
-from pathlib import Path
+import os
 from typing import Optional
 
-import httpx
-from fastapi import FastAPI, Request, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import PlainTextResponse
-from dotenv import load_dotenv
+from redis.asyncio import Redis
 
-load_dotenv()
-logging.basicConfig(level=logging.INFO)
+from app.queue import MessageQueue
+from app.security import InMemoryRateLimiter
+
+logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 log = logging.getLogger("junior-whatsapp-ai")
 
-app = FastAPI(title="Junior WhatsApp AI")
-SKILLS_DIR = Path(__file__).resolve().parent.parent / "skills"
+app = FastAPI(title="Junior WhatsApp AI", version="2.0.0")
 
 VERIFY_TOKEN = os.getenv("WHATSAPP_VERIFY_TOKEN", "")
-ACCESS_TOKEN = os.getenv("WHATSAPP_ACCESS_TOKEN", "")
-PHONE_NUMBER_ID = os.getenv("WHATSAPP_PHONE_NUMBER_ID", "")
 APP_SECRET = os.getenv("META_APP_SECRET", "")
-GRAPH_VERSION = os.getenv("GRAPH_API_VERSION", "vXX.X")
-OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434/api/chat")
-OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2")
-BUSINESS_NAME = os.getenv("BUSINESS_NAME", "Nossa empresa")
-BUSINESS_HOURS = os.getenv("BUSINESS_HOURS", "A informar")
-HUMAN_CONTACT = os.getenv("HUMAN_CONTACT", "A informar")
+REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+MAX_WEBHOOK_BODY_BYTES = int(os.getenv("MAX_WEBHOOK_BODY_BYTES", "1048576"))
+WEBHOOK_RATE_LIMIT = int(os.getenv("WEBHOOK_RATE_LIMIT", "180"))
+WEBHOOK_RATE_WINDOW = int(os.getenv("WEBHOOK_RATE_WINDOW", "60"))
 
-def load_skills() -> str:
-    parts = []
-    for path in sorted(SKILLS_DIR.glob("*.md")):
-        parts.append(f"\n## SKILL: {path.stem}\n{path.read_text(encoding='utf-8')}")
-    return "\n".join(parts)
+webhook_limiter = InMemoryRateLimiter(WEBHOOK_RATE_LIMIT, WEBHOOK_RATE_WINDOW)
 
-SYSTEM_PROMPT = f"""
-Você é o assistente virtual oficial de {BUSINESS_NAME}.
-Atenda em português brasileiro, com educação, clareza e mensagens curtas.
-Horário comercial: {BUSINESS_HOURS}.
-Contato humano: {HUMAN_CONTACT}.
-Não invente preços, estoque, prazos, políticas, descontos ou dados da empresa.
-Se não souber, diga que vai encaminhar para uma pessoa.
-Não peça senhas, códigos de autenticação, dados completos de cartão ou documentos
-desnecessários. Não faça cobranças nem prometa ações que não executou.
-Se o cliente pedir uma pessoa, respeite imediatamente e sinalize HUMAN_HANDOFF.
-{load_skills()}
-"""
+_queue: Optional[MessageQueue] = None
+
+
+def get_queue() -> MessageQueue:
+    """Cria a fila sob demanda (conexão Redis preguiçosa)."""
+    global _queue
+    if _queue is None:
+        _queue = MessageQueue(
+            Redis.from_url(REDIS_URL),
+            dedupe_ttl=int(os.getenv("MESSAGE_DEDUPE_TTL", "86400")),
+        )
+    return _queue
+
 
 def extract_text_messages(payload: dict):
-    """Extrai mensagens de texto dos eventos recebidos pela Cloud API."""
+    """Extrai apenas mensagens de texto de eventos válidos da Cloud API."""
     for entry in payload.get("entry", []):
+        if not isinstance(entry, dict):
+            continue
         for change in entry.get("changes", []):
+            if not isinstance(change, dict):
+                continue
             value = change.get("value", {})
+            if not isinstance(value, dict):
+                continue
             for message in value.get("messages", []):
-                if message.get("type") == "text":
-                    yield {
-                        "id": message.get("id"),
-                        "from": message.get("from"),
-                        "text": message.get("text", {}).get("body", "").strip()
-                    }
+                if not isinstance(message, dict) or message.get("type") != "text":
+                    continue
+                text_obj = message.get("text") or {}
+                if not isinstance(text_obj, dict):
+                    continue
+                yield {
+                    "id": message.get("id"),
+                    "from": message.get("from"),
+                    "text": str(text_obj.get("body", "")).strip(),
+                }
 
-async def ask_ollama(user_text: str) -> str:
-    body = {
-        "model": OLLAMA_MODEL,
-        "stream": False,
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": user_text}
-        ]
-    }
-    async with httpx.AsyncClient(timeout=60) as client:
-        response = await client.post(OLLAMA_URL, json=body)
-        response.raise_for_status()
-        data = response.json()
-    return data.get("message", {}).get("content", "").strip() or \
-        "Não consegui preparar uma resposta agora. Vou encaminhar seu atendimento."
-
-async def send_whatsapp(to: str, message: str):
-    if not all([ACCESS_TOKEN, PHONE_NUMBER_ID]) or "XX" in GRAPH_VERSION:
-        log.warning("Credenciais da Meta ainda não configuradas; resposta não enviada.")
-        return
-    url = f"https://graph.facebook.com/{GRAPH_VERSION}/{PHONE_NUMBER_ID}/messages"
-    headers = {"Authorization": f"Bearer {ACCESS_TOKEN}", "Content-Type": "application/json"}
-    payload = {
-        "messaging_product": "whatsapp",
-        "recipient_type": "individual",
-        "to": to,
-        "type": "text",
-        "text": {"preview_url": False, "body": message[:4096]}
-    }
-    async with httpx.AsyncClient(timeout=30) as client:
-        response = await client.post(url, headers=headers, json=payload)
-        response.raise_for_status()
 
 def verify_meta_signature(raw_body: bytes, signature: Optional[str]) -> bool:
-    if not APP_SECRET:
-        # Configure META_APP_SECRET antes de colocar o webhook em produção.
+    if not APP_SECRET or not signature or not signature.startswith("sha256="):
         return False
-    if not signature or not signature.startswith("sha256="):
-        return False
-    digest = hmac.new(APP_SECRET.encode(), raw_body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest("sha256=" + digest, signature)
+    digest = hmac.new(APP_SECRET.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+    expected = "sha256=" + digest
+    return hmac.compare_digest(expected, signature)
+
 
 @app.get("/health")
 async def health():
+    # Não retorna segredos, tokens ou detalhes da infraestrutura.
     return {"status": "ok", "service": "Junior WhatsApp AI"}
+
+
+@app.get("/health/queue")
+async def health_queue():
+    """Contadores da fila (sem dados de clientes)."""
+    try:
+        return {"status": "ok", **await get_queue().stats()}
+    except Exception:
+        log.exception("Redis indisponível")
+        raise HTTPException(status_code=503, detail="Redis indisponível")
+
 
 @app.get("/webhook")
 async def verify_webhook(request: Request):
+    if not VERIFY_TOKEN:
+        log.error("WHATSAPP_VERIFY_TOKEN não configurado")
+        raise HTTPException(status_code=503, detail="Webhook não configurado")
     params = request.query_params
-    if params.get("hub.mode") == "subscribe" and params.get("hub.verify_token") == VERIFY_TOKEN:
+    supplied = params.get("hub.verify_token", "")
+    if (
+        params.get("hub.mode") == "subscribe"
+        and hmac.compare_digest(supplied, VERIFY_TOKEN)
+    ):
         return PlainTextResponse(params.get("hub.challenge", ""))
     raise HTTPException(status_code=403, detail="Verificação do webhook recusada")
 
+
 @app.post("/webhook")
 async def receive_webhook(request: Request):
-    raw = await request.body()
+    client_ip = request.client.host if request.client else "unknown"
+    if not webhook_limiter.allow(client_ip):
+        raise HTTPException(status_code=429, detail="Muitas requisições")
+
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > MAX_WEBHOOK_BODY_BYTES:
+                raise HTTPException(status_code=413, detail="Requisição muito grande")
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Content-Length inválido")
+
+    raw_buffer = bytearray()
+    async for chunk in request.stream():
+        raw_buffer.extend(chunk)
+        if len(raw_buffer) > MAX_WEBHOOK_BODY_BYTES:
+            raise HTTPException(status_code=413, detail="Requisição muito grande")
+    raw = bytes(raw_buffer)
     if not verify_meta_signature(raw, request.headers.get("X-Hub-Signature-256")):
         raise HTTPException(status_code=401, detail="Assinatura inválida ou segredo não configurado")
     try:
-        payload = await request.json()
-    except Exception:
+        payload = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError):
         raise HTTPException(status_code=400, detail="JSON inválido")
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Formato de evento inválido")
 
-    # A Meta pode enviar eventos de status sem mensagens recebidas.
+    queue = get_queue()
     for item in extract_text_messages(payload):
-        if not item["from"] or not item["text"] or not item["id"]:
+        message_id = item.get("id")
+        sender = item.get("from")
+        text = item.get("text", "")
+        if not message_id or not sender or not text:
+            continue
+        if len(text) > 4000:
+            log.warning("Mensagem acima do limite ignorada; id=%s", str(message_id)[:80])
             continue
         try:
-            answer = await ask_ollama(item["text"])
-            await send_whatsapp(item["from"], answer)
+            # Idempotência compartilhada (Redis): vale para várias réplicas.
+            if not await queue.claim(str(message_id)):
+                log.info("Evento duplicado ignorado; id=%s", str(message_id)[:80])
+                continue
+            await queue.enqueue(
+                {"id": str(message_id), "from": str(sender), "text": text}
+            )
         except Exception:
-            log.exception("Falha ao processar mensagem")
-            # Não expõe detalhes internos ao cliente.
+            # Não conseguimos guardar a mensagem: libera o ID e devolve 503
+            # para que a Meta tente entregar novamente.
+            log.exception("Falha ao enfileirar mensagem; id=%s", str(message_id)[:80])
             try:
-                await send_whatsapp(
-                    item["from"],
-                    "Tive uma dificuldade técnica neste momento. Vou encaminhar seu atendimento para uma pessoa."
-                )
+                await queue.release(str(message_id))
             except Exception:
-                log.exception("Também falhou o envio da mensagem de contingência")
+                log.exception("Falha ao liberar ID de idempotência")
+            raise HTTPException(status_code=503, detail="Fila indisponível")
     return {"status": "received"}
