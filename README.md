@@ -1,4 +1,4 @@
-# Junior WhatsApp AI
+# Android  AI
 
 Agente de atendimento para WhatsApp Business (WhatsApp Cloud API + FastAPI + Ollama + Redis),
 com um chat de teste no estilo ChatGPT e um app de localização (PWA).
