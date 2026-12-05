@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Junior - Localização</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <meta name="theme-color" content="#1a6ef5">
+  <link rel="apple-touch-icon" href="icons/icon-192.png">
+  <link rel="stylesheet" href="estilo.css">
+</head>
+<body>
+  <main class="cartao">
+    <h1>Onde você está?</h1>
+    <p class="subtitulo">Use sua localização ou informe o CEP para encontrar o endereço.</p>
+
+    <button id="btn-localizacao" class="btn btn-primario" type="button">
+      <span class="btn-texto">Usar minha localização</span>
+      <span class="spinner" aria-hidden="true"></span>
+    </button>
+
+    <div id="status" class="status" role="status" aria-live="polite" hidden></div>
+
+    <div class="divisor"><span>ou</span></div>
+
+    <form id="form-cep" class="form-cep" novalidate>
+      <label for="cep">CEP</label>
+      <div class="linha">
+        <input id="cep" name="cep" inputmode="numeric" autocomplete="postal-code"
+               placeholder="00000-000" maxlength="9">
+        <button id="btn-cep" class="btn btn-secundario" type="submit">Buscar</button>
+      </div>
+    </form>
+  </main>
+  <script src="geolocalizacao.js"></script>
+  <script>if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js");</script>
+</body>
+</html>

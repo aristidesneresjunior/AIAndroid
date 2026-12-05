@@ -66,7 +66,10 @@ async def main() -> None:
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, stop.set)
+        try:
+            loop.add_signal_handler(sig, stop.set)
+        except NotImplementedError:
+            pass  # Windows: Ctrl+C vira KeyboardInterrupt, tratado abaixo
 
     log.info("Worker iniciado (concorrência=%d, tentativas=%d)", CONCURRENCY, MAX_ATTEMPTS)
     await asyncio.gather(*(consumer_loop(queue, stop) for _ in range(CONCURRENCY)))
@@ -74,4 +77,7 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        log.info("Worker encerrado")

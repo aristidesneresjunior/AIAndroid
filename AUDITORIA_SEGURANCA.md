@@ -21,7 +21,7 @@
 
 Comando: `python -m unittest discover -s tests -v`
 
-Resultado: **7 testes aprovados**.
+Resultado: **15 testes aprovados** (mais os de fila, que exigem `fakeredis`).
 
 Os testes cobrem assinatura HMAC válida/inválida, falha fechada do token do webhook,
 limite de requisições, deduplicação e rejeição de acesso ao chat sem chave válida.
@@ -54,3 +54,12 @@ Esta é uma revisão estática acompanhada de testes unitários locais. Não é 
 scanner de dependências, revisão de infraestrutura, teste de carga ou certificação
 formal de segurança. Não foi possível validar credenciais, conta Meta, Ollama remoto
 ou ambiente de hospedagem porque esses acessos não foram fornecidos.
+
+## Atualização (28/11/2026)
+
+- `.env` agora é lido por caminho fixo (raiz do projeto) em `app/main.py`, `app/services.py` e `chat_app.py`.
+  Antes, a API iniciada por `uvicorn app.main:app` não lia o `.env`: webhook respondia 503 e a geocodificação ficava desativada.
+- Chat de teste ganhou versão para Cloudflare Workers (`cloudflare/junior-chat`): chave obrigatória em secret,
+  comparação em tempo constante, validação do corpo e limite por IP (aproximado, por instância).
+- Pendência: `send_whatsapp` apenas registra aviso e retorna quando as credenciais da Meta estão incompletas;
+  o job é confirmado e a resposta se perde. Em produção, prefira falhar para acionar a retentativa.

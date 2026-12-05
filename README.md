@@ -1,90 +1,76 @@
 # Junior WhatsApp AI
 
-MVP de agente de atendimento para WhatsApp Business usando WhatsApp Cloud API,
-FastAPI, Ollama e Skills em arquivos Markdown.
+Agente de atendimento para WhatsApp Business (WhatsApp Cloud API + FastAPI + Ollama + Redis),
+com um chat de teste no estilo ChatGPT e um app de localização (PWA).
 
 ## Requisitos
-- Python 3.11+
-- Ollama instalado e executando
-- Conta Meta for Developers e WhatsApp Business Platform configurados
-- URL pública HTTPS para o webhook em produção
+- Python 3.11+ e Ollama instalado (`ollama pull llama3.2`)
+- Redis (só para o fluxo do WhatsApp; o chat de teste não precisa)
+- Conta Meta for Developers + WhatsApp Business Platform e URL pública HTTPS (só em produção)
+- Node.js LTS (só para publicar o chat na Cloudflare)
 
-## Instalação local
-1. Crie um ambiente virtual: `python -m venv .venv`
-2. Ative-o e instale: `pip install -r requirements.txt`
-3. Copie `.env.example` para `.env` e preencha as credenciais.
-4. Gere segredos fortes para `WHATSAPP_VERIFY_TOKEN` e `CHAT_API_TOKEN` (por exemplo, `python -c "import secrets; print(secrets.token_urlsafe(32))"`).
-5. Baixe o modelo: `ollama pull llama3.2` e inicie o Ollama.
-6. Inicie a API do WhatsApp: `uvicorn app.main:app --host 127.0.0.1 --port 8000`.
-7. Para o chat de teste, em outro terminal execute `uvicorn chat_app:app --host 127.0.0.1 --port 8001` e abra `http://127.0.0.1:8001`.
-8. No chat, informe o valor configurado em `CHAT_API_TOKEN`.
+## Instalação local (Windows / PowerShell)
+```powershell
+python -m venv .venv
+.\.venv\Scripts\pip install -r requirements.txt
+Copy-Item .env.example .env
+python -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+Edite o `.env`: cole o valor gerado em `CHAT_API_TOKEN` (e gere outro para `WHATSAPP_VERIFY_TOKEN`).
+O `.env` é lido automaticamente de dentro da pasta do projeto, de qualquer pasta que você inicie o servidor.
 
-> O chat de teste deve permanecer em localhost. Não o exponha diretamente à internet.
+## Chat de teste (estilo ChatGPT) — no seu computador
+```powershell
+powershell -ExecutionPolicy Bypass -File .\Iniciar-Chat.ps1          # inicia e abre a janela
+powershell -ExecutionPolicy Bypass -File .\Iniciar-Chat.ps1 -Parar   # encerra
+```
+Abre em `http://127.0.0.1:8001`. Na primeira vez, informe o `CHAT_API_TOKEN` na janelinha da chave.
+Recursos: conversas salvas no navegador, busca, chat temporário, anexar arquivo de texto (+),
+ditado por voz, exportar conversa em .txt. Mantenha o chat em localhost; não o exponha à internet.
 
-## Webhook
-- Verificação GET: `/webhook`
-- Recebimento POST: `/webhook`
-- Saúde: `/health`
+## Chat na Cloudflare (Workers AI)
+A pasta `cloudflare/junior-chat` tem a mesma tela rodando em um Worker com Llama 3.2 3B do Workers AI.
+```powershell
+cd .\cloudflare\junior-chat
+powershell -ExecutionPolicy Bypass -File .\Deploy-Cloudflare.ps1             # publica e gera a chave
+powershell -ExecutionPolicy Bypass -File .\Deploy-Cloudflare.ps1 -NovaChave  # troca a chave
+```
+A chave de acesso fica no secret `CHAT_API_TOKEN` do Worker. O limite de 15 mensagens/minuto por IP é aproximado
+(cada instância do Worker conta separado); a proteção real é a chave.
 
-Configure no painel da Meta o callback HTTPS `/webhook`, o mesmo
-`WHATSAPP_VERIFY_TOKEN` e a assinatura de mensagens recebidas. O código valida
-`X-Hub-Signature-256` usando `META_APP_SECRET`.
+## API do WhatsApp
+```powershell
+.\.venv\Scripts\python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+.\.venv\Scripts\python -m app.worker      # em outro terminal (uma instância)
+```
+Ou, com Docker: `docker compose up --build` (redis + api + worker).
 
-## Controles adicionados
-- Verificação HMAC da assinatura da Meta com comparação em tempo constante.
-- Falha fechada quando `WHATSAPP_VERIFY_TOKEN` ou `META_APP_SECRET` não estão configurados.
-- Limite de tamanho do corpo do webhook e validação do JSON recebido.
-- Rate limit local para o webhook e para o chat de teste.
-- Deduplicação temporária de IDs de mensagem no processo.
-- Chave de API obrigatória no endpoint `/perguntar`.
-- Limites de tamanho e validação do histórico de conversa.
-- Mensagens de erro genéricas para não expor detalhes internos.
-- Container executado com usuário sem privilégios e `.dockerignore`.
+- Verificação: `GET /webhook` · Recebimento: `POST /webhook` (assinatura `X-Hub-Signature-256` com `META_APP_SECRET`)
+- Saúde: `GET /health` · Fila: `GET /health/queue`
+- O webhook valida a assinatura, registra o ID (idempotência no Redis) e enfileira; o worker consulta o Ollama e responde.
+- Falhas são reprocessadas com espera crescente (5s, 10s, 20s...) até `WORKER_MAX_ATTEMPTS`; depois vão para `wa:dead`.
+- Redis fora do ar: o webhook responde 503 e a Meta reenvia.
 
-## Importante: limites desta versão
-Os limites de requisições e a deduplicação usam memória local. Eles são úteis para
-um único processo, mas não são distribuídos entre vários workers/containers e
-são perdidos ao reiniciar. Para produção com escala, use Redis para rate limit e
-uma chave única persistente em PostgreSQL/Redis para idempotência. Também use
-proxy HTTPS, firewall, monitoramento, backups e rotação de segredos.
-
-O webhook processa mensagens sequencialmente e ainda não possui fila durável.
-Para alto volume, implemente fila de tarefas e retentativas controladas. A
-transferência humana descrita nas skills ainda precisa de integração com um
-sistema de atendimento para ser uma transferência operacional real.
+## App de localização (PWA)
+Fica em `web/` e é servido pela API em `http://localhost:8000/app/` (`Iniciar-App.ps1`, `Criar-Atalho.ps1`, `Parar-App.ps1`).
+A geocodificação reversa usa `LOCATIONIQ_API_KEY` no `.env`.
 
 ## Configuração Meta
-- Troque `GRAPH_API_VERSION=vXX.X` por uma versão atualmente suportada pela Meta.
+- Troque `GRAPH_API_VERSION=vXX.X` por uma versão suportada pela Meta.
 - Configure `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID` e `META_APP_SECRET`.
-- Use HTTPS e um servidor público estável para o webhook.
-- Nunca publique o `.env` ou tokens no Git.
-- Respeite a janela de atendimento, modelos aprovados e políticas da plataforma.
-- Teste com número de teste e contatos autorizados antes de liberar aos clientes.
+- Use HTTPS e um servidor público estável para o webhook; teste com número de teste antes de liberar.
+- Nunca publique o `.env` nem tokens no Git.
 
 ## Testes
-Execute: `python -m unittest discover -s tests -v`.
+```powershell
+pip install -r requirements-dev.txt
+python -m unittest discover -s tests -v
+```
 
 ## Estrutura
-- `app/main.py`: webhook, chamada ao Ollama e envio pela Cloud API.
-- `app/security.py`: rate limit e deduplicação locais.
-- `chat_app.py`: interface local de teste protegida por chave.
-- `skills/*.md`: habilidades independentes do agente.
-- `.env.example`: variáveis necessárias (sem segredos reais).
+- `app/main.py`: webhook e rotas da API · `app/worker.py`: consumidor da fila · `app/services.py`: Ollama e WhatsApp
+- `app/queue.py`, `app/security.py`, `app/geocode.py`: fila Redis, limites e geocodificação
+- `chat_app.py`: chat de teste local (estilo ChatGPT) · `cloudflare/junior-chat/`: versão para a Cloudflare
+- `web/`: app de localização · `skills/*.md`: habilidades do agente · `.env.example`: variáveis (sem segredos)
 
-## V2 – Etapa 1: fila assíncrona (Redis)
-
-O webhook agora só valida a assinatura, registra o ID da mensagem (idempotência
-no Redis) e enfileira, respondendo 200 à Meta em milissegundos. O processamento
-(Ollama + envio ao WhatsApp) roda no worker:
-
-    docker compose up --build        # redis + api + worker
-    python -m app.worker             # worker local, sem Docker
-
-- Falhas são reprocessadas com espera crescente (5s, 10s, 20s...), até `WORKER_MAX_ATTEMPTS`.
-- Esgotadas as tentativas, a mensagem vai para `wa:dead` e o cliente recebe aviso de contingência.
-- Se o Redis estiver fora, o webhook responde 503 e a Meta reenvia a mensagem.
-- `GET /health/queue` mostra os contadores (inbox, processing, delayed, dead).
-- Ao iniciar, o worker devolve à fila jobs que ficaram "em processamento" após uma queda.
-  Rode **uma** instância do worker (concorrência via `WORKER_CONCURRENCY`).
-
-Testes: `pip install -r requirements-dev.txt && python -m unittest discover -s tests`
+Riscos conhecidos e pendências de produção: veja `AUDITORIA_SEGURANCA.md`.

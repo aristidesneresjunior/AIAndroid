@@ -5,12 +5,20 @@ import hmac
 import json
 import logging
 import os
+from pathlib import Path
 from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from fastapi.responses import PlainTextResponse
 from redis.asyncio import Redis
 
+from dotenv import load_dotenv
+
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")  # antes de importar app.* (eles leem variáveis de ambiente)
+
+from app.geocode import router as geocode_router
 from app.queue import MessageQueue
 from app.security import InMemoryRateLimiter
 
@@ -18,6 +26,13 @@ logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 log = logging.getLogger("junior-whatsapp-ai")
 
 app = FastAPI(title="Junior WhatsApp AI", version="2.0.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[o.strip() for o in os.getenv("CORS_ORIGINS", "http://localhost:8080").split(",") if o.strip()],
+    allow_methods=["GET"],
+    allow_headers=[],
+)
+app.include_router(geocode_router)
 
 VERIFY_TOKEN = os.getenv("WHATSAPP_VERIFY_TOKEN", "")
 APP_SECRET = os.getenv("META_APP_SECRET", "")
@@ -162,3 +177,9 @@ async def receive_webhook(request: Request):
                 log.exception("Falha ao liberar ID de idempotência")
             raise HTTPException(status_code=503, detail="Fila indisponível")
     return {"status": "received"}
+
+
+# Página/app de localização (PWA). Montada por último para não sombrear as rotas da API.
+_WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+if _WEB_DIR.is_dir():
+    app.mount("/app", StaticFiles(directory=_WEB_DIR, html=True), name="web")

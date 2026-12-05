@@ -11,3 +11,9 @@ __pycache__/
 .ruff_cache/
 *.log
 .DS_Store
+node_modules/
+.wrangler/
+.dev.vars
+
+.venv/
+.env
